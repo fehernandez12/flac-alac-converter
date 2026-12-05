@@ -10,12 +10,13 @@ A command-line tool that converts FLAC files to Apple Lossless (ALAC) `.m4a` fil
   - The embedded cover is re-encoded as a baseline JPEG no larger than 1000 px per side (`-art-size` changes this).
   - The `moov` atom is placed at the start of the file.
 - **Fully lossless mode** (`-ipod=false`). Sample rate and bit depth are kept up to 24-bit (for example 24/96) and covers are copied as-is. FLAC files above 24 bits are refused in this mode because ALAC can't store them without losing data. These files will **not** play on an iPod 5G.
-- **Keeps existing tags and artwork.** It copies the FLAC's tags (title, artist, album, album artist, date, genre, composer, comment, track and disc numbers, compilation) and its embedded JPEG/PNG cover.
+- **Keeps existing tags.** It copies the FLAC's tags (title, artist, album, album artist, date, genre, composer, comment, track and disc numbers, compilation).
+- **Artwork on every track.** Every track of an album gets the same cover, and each output file is checked to make sure the cover is really in it. See [Cover art](#cover-art).
 - **Optional online metadata** (`-m`):
   - Tags come from **MusicBrainz**. If the FLAC is already tagged with a MusicBrainz release ID (for example by Picard), that release is used directly.
-  - Artwork comes from the **Cover Art Archive** at the original upload resolution.
-  - If MusicBrainz has no good match or isn't reachable, it falls back to the **iTunes Search API**, which also provides artwork up to the store's largest size.
-  - It tries each artwork source until it finds an image at least 1400 px on its shortest side, and keeps the largest one it found. An embedded cover is only replaced when the downloaded one is bigger.
+  - If MusicBrainz has no good match or isn't reachable, tags come from the **iTunes Search API** instead.
+  - Artwork comes from **Apple's iTunes catalog** first, usually at 1400–5000 px. The **Cover Art Archive** is only a fallback, and it's used carefully. See [Artwork and rate limits](#artwork-and-rate-limits).
+  - It tries each artwork source until it finds an image at least 1400 px on its shortest side, and keeps the largest one it found.
   - Each album is looked up **as a whole**, so all of its tracks get tags from the same release and never from a compilation that happens to contain one of the songs. Artwork is downloaded once per album.
 - **Consistent album tags.** All tracks of an album folder end up with the same album, album artist, date and compilation flag, even without `-m`. See [Albums and folders](#albums-and-folders).
 - **Splits album images using their CUE sheet.** If a FLAC holds a whole album and has a `.cue` sheet next to it, it's split into one `.m4a` per track. See [Splitting album images](#splitting-album-images-cue-sheets).
@@ -58,6 +59,8 @@ You can put flags before or after the paths.
 | `-j, -jobs N` | Number of parallel conversions. Defaults to the number of CPUs. |
 | `-n, -dry-run` | Show what would happen, including metadata lookups, without writing any files. |
 | `-q` | Only print errors and the final summary. |
+| `-art-sources LIST` | With `-m`: artwork sources to try, in order. `itunes` is Apple, `caa` is the Cover Art Archive. Defaults to `itunes,caa`. Use `itunes` to never contact the Internet Archive. |
+| `-contact EMAIL` | Your e-mail or URL, sent in the User-Agent header as MusicBrainz and the Internet Archive ask. Defaults to `$FLAC2ALAC_CONTACT`. |
 | `-itunes-country CC` | iTunes Store country used for fallback lookups. Defaults to `US`. |
 | `-ffmpeg PATH`, `-ffprobe PATH` | Use FFmpeg binaries that aren't on your `PATH`. |
 | `-version` | Print the version. |
@@ -115,6 +118,37 @@ Tracks are grouped into albums before any tags are written:
 - **Grouping.** Tracks in the same folder belong to the same album when their album titles match. Case, punctuation and decorations such as "(Remastered)" or "[Deluxe]" are ignored. Tracks with no album tag join the folder's largest album, and a folder whose tracks name different albums is split into those albums. Multi-disc sets in one folder stay together.
 - **Unifying local tags.** Within each album, the most common album title, album artist and date are written to every track, a compilation flag on any track applies to all of them, and empty genres are filled in. If there are no album artist tags, the track artist shared by at least half the tracks is used. Otherwise the album is marked as a "Various Artists" compilation. Folders of loose tracks with no album tags at all are left alone.
 
+## Cover art
+
+Each album gets a single cover, which is embedded in **all** of its tracks. The tool picks the largest of these, preferring them in this order when sizes tie:
+
+1. the artwork downloaded with `-m`;
+2. a cover image in the album folder: `cover`, `folder`, `front`, `albumart`, `album` or `artwork`, as `.jpg`, `.jpeg` or `.png`, in any letter case;
+3. the covers embedded in the album's tracks. When one track has a cover and others don't, it's copied to the rest.
+
+Details:
+
+- If a FLAC embeds several pictures, the one tagged as the front cover is used, even if a back cover or booklet scan is bigger.
+- Covers in other formats, such as BMP or GIF, are converted to JPEG, because MP4 files (and iPods) only support JPEG and PNG.
+- Loose tracks with no album tag keep their own embedded cover, falling back to the downloaded cover and then the folder image.
+- After converting, each file is checked. If a cover should be there and isn't, that track fails instead of being written without one.
+- Tracks for which no cover exists anywhere are listed with a warning, plus a count at the end.
+
+## Artwork and rate limits
+
+The Cover Art Archive's images are hosted by the **Internet Archive**, which blocks clients that download too fast (HTTP 403). The tool is built to stay well within every service's limits:
+
+- **Apple first.** By default artwork comes from Apple's iTunes catalog (`-art-sources itunes,caa`). The Cover Art Archive is only contacted when Apple doesn't have a cover of at least 1400 px.
+- **Gentle Cover Art Archive use.** When it is used:
+  - downloads happen one at a time, at least 3 s apart;
+  - covers are only requested for releases that MusicBrainz says have one;
+  - in iPod mode the 1200 px thumbnail is downloaded instead of the original scan, which can be tens of MB. The original is still used with `-ipod=false` or `-save-cover`.
+- **Automatic back-off.** If the archive refuses a request (403 or 429), the tool stops contacting it for 24 hours, or for as long as its `Retry-After` header asks. Albums still get Apple artwork in the meantime. The block is saved to disk, so later runs respect it too.
+- **Disk cache.** Downloaded covers are cached, so converting the same albums again (for example with `-f`) doesn't download them again. Covers that don't exist are remembered for 7 days. The cache is in `~/Library/Caches/flac2alac` on macOS and `~/.cache/flac2alac` on Linux. Delete that folder to clear it, including any saved block.
+- **Other services.** MusicBrainz requests are spaced 1.1 s apart, and iTunes Search requests 3 s apart (Apple allows about 20 per minute). Pass `-contact you@example.com` so the services know who to contact instead of blocking the tool.
+
+To avoid the Internet Archive completely, use `-art-sources itunes`.
+
 ## How metadata matching works
 
 With `-m`, each album is resolved once, as a whole:
@@ -153,6 +187,8 @@ The end-to-end tests run FFmpeg against fake MusicBrainz, Cover Art Archive and 
 - in lossless mode, the decoded PCM is bit-identical to the source;
 - in iPod mode, the output is 16-bit, at most 48 kHz and stereo, with a bounded JPEG cover and `moov` first, and CD-quality sources stay bit-identical;
 - tracks in a folder get the album's tags even when one track's best individual match is a compilation;
+- every track of an album gets a cover, from the folder image or another track's embedded cover (including BMP covers), and front covers win over back covers;
+- artwork comes from Apple first, is cached, and a refused Cover Art Archive request stops further requests, in the same run and in later runs;
 - tracks split from a CUE image have exact sample counts and, in lossless mode, join back bit-identically to the image.
 
 If FFmpeg isn't installed, these tests are skipped.

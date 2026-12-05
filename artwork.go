@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"image"
 	_ "image/jpeg"
@@ -43,22 +42,20 @@ func newArtwork(data []byte, source string) (*Artwork, error) {
 	return a, nil
 }
 
-// coverArtArchive fetches original-resolution front covers from coverartarchive.org.
+// coverArtArchive describes coverartarchive.org, whose images are served by the Internet Archive.
 type coverArtArchive struct {
 	baseURL string
 	http    *httpGetter
 }
 
-func (c *coverArtArchive) front(ctx context.Context, kind, mbid string) (*Artwork, error) {
-	if mbid == "" {
-		return nil, errNotFound
+// frontURL returns the URL of a front cover: the original upload when full is
+// set, otherwise the 1200px thumbnail, which is far smaller to download.
+func (c *coverArtArchive) frontURL(kind, mbid string, full bool) string {
+	u := fmt.Sprintf("%s/%s/%s/front", c.baseURL, kind, mbid)
+	if !full {
+		u += "-1200"
 	}
-	// "/front" redirects to the original, full-size upload.
-	data, err := c.http.get(ctx, fmt.Sprintf("%s/%s/%s/front", c.baseURL, kind, mbid), "image/*", maxArtworkBytes)
-	if err != nil {
-		return nil, err
-	}
-	return newArtwork(data, "Cover Art Archive")
+	return u
 }
 
 var itunesArtSizeRe = regexp.MustCompile(`/\d+x\d+[a-z]*(-\d+)?\.(jpg|png|webp)$`)

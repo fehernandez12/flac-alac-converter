@@ -123,7 +123,7 @@ func fakeServices(t *testing.T) lookupEndpoints {
 				"release-group":{"id":"rg-1","primary-type":"Album"},"media":[{"position":1}]}]}]}`)
 	})
 	mux.HandleFunc("/ws/2/release/rel-1", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"id":"rel-1","title":"Test Album","status":"Official","date":"1999-01-02",
+		fmt.Fprint(w, `{"id":"rel-1","title":"Test Album","status":"Official","date":"1999-01-02","cover-art-archive":{"front":true},
 			"artist-credit":[{"name":"Test Artist"}],
 			"release-group":{"id":"rg-1","primary-type":"Album"},
 			"genres":[{"name":"indie rock","count":3},{"name":"pop","count":1}],
@@ -140,7 +140,7 @@ func fakeServices(t *testing.T) lookupEndpoints {
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	return lookupEndpoints{MusicBrainz: srv.URL + "/ws/2", CoverArt: srv.URL, ITunes: srv.URL, MinInterval: time.Millisecond}
+	return lookupEndpoints{MusicBrainz: srv.URL + "/ws/2", CoverArt: srv.URL, ITunes: srv.URL, MinInterval: time.Millisecond, CacheDir: t.TempDir()}
 }
 
 func TestEndToEndWithOnlineMetadata(t *testing.T) {
@@ -386,7 +386,7 @@ func TestCueSplit(t *testing.T) {
 // album's tags.
 func TestAlbumConsistencyAvoidsCompilations(t *testing.T) {
 	requireFFmpeg(t)
-	const albumJSON = `{"id":"rel-album","title":"Real Album","status":"Official","date":"1999-05-01",
+	const albumJSON = `{"id":"rel-album","title":"Real Album","status":"Official","date":"1999-05-01","cover-art-archive":{"front":true},
 		"artist-credit":[{"name":"Band"}],"release-group":{"id":"rg-a","primary-type":"Album"},
 		"genres":[{"name":"rock","count":5}],
 		"media":[{"position":1,"track-count":3,"tracks":[
@@ -426,7 +426,7 @@ func TestAlbumConsistencyAvoidsCompilations(t *testing.T) {
 	mux.HandleFunc("/search", func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"results":[]}`) })
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
-	ep := lookupEndpoints{MusicBrainz: srv.URL + "/ws/2", CoverArt: srv.URL, ITunes: srv.URL, MinInterval: time.Millisecond}
+	ep := lookupEndpoints{MusicBrainz: srv.URL + "/ws/2", CoverArt: srv.URL, ITunes: srv.URL, MinInterval: time.Millisecond, CacheDir: t.TempDir()}
 
 	dir := t.TempDir()
 	src := filepath.Join(dir, "album")
@@ -467,5 +467,66 @@ func TestAlbumConsistencyAvoidsCompilations(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), `"Bonus Demo" is not on the MusicBrainz release`) {
 		t.Errorf("missing warning for the unmatched track:\n%s", stderr.String())
+	}
+}
+
+func TestEveryTrackGetsArtwork(t *testing.T) {
+	requireFFmpeg(t)
+	dir := t.TempDir()
+	audio := []string{"-f", "lavfi", "-i", "sine=duration=1:sample_rate=44100", "-sample_fmt", "s16"}
+	plain := func(path string, tags ...string) {
+		args := append([]string{}, audio...)
+		for _, tag := range tags {
+			args = append(args, "-metadata", tag)
+		}
+		ffmpegRun(t, append(append(args, "-c:a", "flac"), path)...)
+	}
+	mkdir := func(name string) string {
+		d := filepath.Join(dir, "in", name)
+		os.MkdirAll(d, 0o755)
+		return d
+	}
+
+	// Album A: one BMP cover (dropped before), one small JPEG, one without art.
+	a := mkdir("A")
+	makeFLACWithCover(t, filepath.Join(a, "1.flac"), audio, makeCover(t, filepath.Join(dir, "a.bmp"), "600x600"), "ALBUM=A", "TITLE=1")
+	makeFLACWithCover(t, filepath.Join(a, "2.flac"), audio, makeCover(t, filepath.Join(dir, "a.jpg"), "300x300"), "ALBUM=A", "TITLE=2")
+	plain(filepath.Join(a, "3.flac"), "ALBUM=A", "TITLE=3")
+
+	// Album B: no embedded art, only a folder.jpg next to the files.
+	b := mkdir("B")
+	plain(filepath.Join(b, "1.flac"), "ALBUM=B", "TITLE=1")
+	plain(filepath.Join(b, "2.flac"), "ALBUM=B", "TITLE=2")
+	makeCover(t, filepath.Join(b, "Folder.jpg"), "800x800")
+
+	// C: the front cover must win over a larger back cover.
+	c := mkdir("C")
+	tmp := filepath.Join(dir, "c-audio.flac")
+	plain(tmp)
+	ffmpegRun(t, "-i", tmp, "-i", makeCover(t, filepath.Join(dir, "back.png"), "900x900"),
+		"-i", makeCover(t, filepath.Join(dir, "front.png"), "400x400"),
+		"-map", "0", "-map", "1", "-map", "2", "-c", "copy",
+		"-disposition:v", "attached_pic", "-metadata:s:v:0", "comment=Cover (back)", "-metadata:s:v:1", "comment=Cover (front)",
+		"-metadata", "ALBUM=C", filepath.Join(c, "1.flac"))
+
+	// D: a loose track with no artwork anywhere.
+	plain(filepath.Join(mkdir("D"), "1.flac"), "TITLE=Lonely")
+
+	out := filepath.Join(dir, "out")
+	var stdout, stderr bytes.Buffer
+	if code := run(context.Background(), []string{"-no-metadata", "-o", out, filepath.Join(dir, "in")}, strings.NewReader(""), &stdout, &stderr, defaultEndpoints); code != 0 {
+		t.Fatalf("exit %d\n%s%s", code, stdout.String(), stderr.String())
+	}
+	for path, side := range map[string]int{"A/1.m4a": 600, "A/2.m4a": 600, "A/3.m4a": 600, "B/1.m4a": 800, "B/2.m4a": 800, "C/1.m4a": 400} {
+		p := probe(t, filepath.Join(out, path))
+		if len(p.Streams) != 2 || p.Streams[1].CodecName != "mjpeg" || p.Streams[1].Width != side {
+			t.Errorf("%s: want a %dpx JPEG cover, got %+v", path, side, p.Streams)
+		}
+	}
+	if p := probe(t, filepath.Join(out, "D/1.m4a")); len(p.Streams) != 1 {
+		t.Errorf("D/1.m4a: unexpected streams %+v", p.Streams)
+	}
+	if !strings.Contains(stderr.String(), "1 track(s) have no artwork") {
+		t.Errorf("missing no-artwork summary:\n%s", stderr.String())
 	}
 }

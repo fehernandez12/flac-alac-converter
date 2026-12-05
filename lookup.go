@@ -22,9 +22,11 @@ type lookupEndpoints struct {
 	MusicBrainz string
 	CoverArt    string
 	ITunes      string
-	// MinInterval between MusicBrainz/iTunes requests; zero means the
+	// MinInterval between requests to each service; zero means the
 	// services' published limits (tests use a tiny value).
 	MinInterval time.Duration
+	// CacheDir overrides the artwork cache location (tests use a temp dir).
+	CacheDir string
 }
 
 var defaultEndpoints = lookupEndpoints{
@@ -33,12 +35,43 @@ var defaultEndpoints = lookupEndpoints{
 	ITunes:      "https://itunes.apple.com",
 }
 
+// Artwork sources accepted by -art-sources.
+const (
+	artITunes = "itunes"
+	artCAA    = "caa"
+)
+
+// LookupConfig configures online lookups.
+type LookupConfig struct {
+	Endpoints     lookupEndpoints
+	FetchArt      bool
+	ITunesCountry string
+	// ArtSources lists artwork sources in the order they are tried.
+	ArtSources []string
+	// CAAFullSize downloads original Cover Art Archive uploads (which can
+	// be tens of MB) instead of the 1200px thumbnail.
+	CAAFullSize bool
+}
+
+// caaBlockTime is how long the Cover Art Archive is left alone after it
+// refuses a request without saying when to come back.
+const caaBlockTime = 24 * time.Hour
+
 // Lookup resolves tags and artwork online. It is safe for concurrent use.
 type Lookup struct {
-	mb       *musicBrainz
-	caa      *coverArtArchive
-	itunes   *iTunes
-	fetchArt bool
+	mb          *musicBrainz
+	caa         *coverArtArchive
+	itunes      *iTunes
+	itunesCDN   *httpGetter
+	cache       *diskCache
+	fetchArt    bool
+	artSources  []string
+	caaFullSize bool
+
+	// caaMu allows a single Cover Art Archive download at a time.
+	caaMu      sync.Mutex
+	caaWarned  bool
+	caaBlocked time.Time
 
 	mu            sync.Mutex
 	albumLocks    map[string]*sync.Mutex
@@ -46,20 +79,42 @@ type Lookup struct {
 	artCache      map[string]*Artwork // nil value = already tried, nothing found
 }
 
-func NewLookup(ep lookupEndpoints, fetchArt bool, itunesCountry string) *Lookup {
-	mbInterval, itInterval := 1100*time.Millisecond, time.Second
+func NewLookup(cfg LookupConfig) *Lookup {
+	ep := cfg.Endpoints
+	// MusicBrainz allows 1 request/s; Apple's Search API about 20/minute.
+	// The Internet Archive (which serves Cover Art Archive images) blocks
+	// clients that download quickly or in parallel.
+	mbInterval, itInterval, caaInterval, cdnInterval := 1100*time.Millisecond, 3*time.Second, 3*time.Second, 250*time.Millisecond
 	if ep.MinInterval > 0 {
-		mbInterval, itInterval = ep.MinInterval, ep.MinInterval
+		mbInterval, itInterval, caaInterval, cdnInterval = ep.MinInterval, ep.MinInterval, ep.MinInterval, ep.MinInterval
 	}
-	return &Lookup{
+	caaHTTP := newHTTPGetter(caaInterval)
+	caaHTTP.attempts, caaHTTP.failFast = 2, true
+	cdn := newHTTPGetter(cdnInterval)
+	cdn.attempts = 3
+	cacheDir := ep.CacheDir
+	if cacheDir == "" {
+		cacheDir = defaultCacheDir()
+	}
+	sources := cfg.ArtSources
+	if len(sources) == 0 {
+		sources = []string{artITunes, artCAA}
+	}
+	l := &Lookup{
 		mb:            newMusicBrainz(ep.MusicBrainz, newHTTPGetter(mbInterval)),
-		caa:           &coverArtArchive{baseURL: ep.CoverArt, http: newHTTPGetter(0)},
-		itunes:        &iTunes{baseURL: ep.ITunes, country: itunesCountry, http: newHTTPGetter(itInterval)},
-		fetchArt:      fetchArt,
+		caa:           &coverArtArchive{baseURL: ep.CoverArt, http: caaHTTP},
+		itunes:        &iTunes{baseURL: ep.ITunes, country: cfg.ITunesCountry, http: newHTTPGetter(itInterval)},
+		itunesCDN:     cdn,
+		cache:         &diskCache{dir: cacheDir},
+		fetchArt:      cfg.FetchArt,
+		artSources:    sources,
+		caaFullSize:   cfg.CAAFullSize,
 		albumLocks:    map[string]*sync.Mutex{},
 		albumReleases: map[string]string{},
 		artCache:      map[string]*Artwork{},
 	}
+	l.caaBlocked = l.cache.blockedUntil(artCAA)
+	return l
 }
 
 func albumKey(m Metadata) string {
@@ -202,42 +257,31 @@ func (l *Lookup) artwork(ctx context.Context, rel *mbRelease, song *itunesResult
 			return
 		}
 		a, err := fetch()
-		if err != nil && !errors.Is(err, errNotFound) && ctx.Err() == nil {
+		if err != nil && !errors.Is(err, errNotFound) && !errors.Is(err, errSkipped) && ctx.Err() == nil {
 			*warnings = append(*warnings, fmt.Sprintf("%s: %v", what, err))
 		}
 		if a != nil && (art == nil || a.Pixels() > art.Pixels()) {
 			art = a
 		}
 	}
-	if rel != nil {
-		try(func() (*Artwork, error) { return l.caa.front(ctx, "release", rel.ID) }, "Cover Art Archive")
-		try(func() (*Artwork, error) { return l.caa.front(ctx, "release-group", rel.ReleaseGroup.ID) }, "Cover Art Archive")
-	}
-	try(func() (*Artwork, error) {
-		artURL := ""
-		if song != nil {
-			artURL = song.ArtworkURL100
-		} else {
-			alb, err := l.itunes.findAlbum(ctx, firstNonEmpty(m.AlbumArtist, m.Artist), m.Album)
-			if err != nil || alb == nil {
-				return nil, err
-			}
-			artURL = alb.ArtworkURL100
-		}
-		if artURL == "" {
-			return nil, nil
-		}
-		var lastErr error
-		for _, u := range hiResITunesArtworkURLs(artURL) {
-			data, err := l.itunes.http.get(ctx, u, "image/*", maxArtworkBytes)
-			if err != nil {
-				lastErr = err
+	for _, src := range l.artSources {
+		switch src {
+		case artITunes:
+			try(func() (*Artwork, error) { return l.itunesArtwork(ctx, song, m) }, "iTunes artwork")
+		case artCAA:
+			if rel == nil {
 				continue
 			}
-			return newArtwork(data, "iTunes")
+			// Only ask for a release's cover if MusicBrainz says it has one;
+			// the release group's cover is the fallback.
+			if rel.CoverArtArchive.Front {
+				try(func() (*Artwork, error) { return l.caaFront(ctx, "release", rel.ID, warnings) }, "Cover Art Archive")
+			}
+			try(func() (*Artwork, error) {
+				return l.caaFront(ctx, "release-group", rel.ReleaseGroup.ID, warnings)
+			}, "Cover Art Archive")
 		}
-		return nil, lastErr
-	}, "iTunes artwork")
+	}
 
 	if cacheKey != "" && ctx.Err() == nil {
 		l.mu.Lock()
@@ -245,4 +289,89 @@ func (l *Lookup) artwork(ctx context.Context, rel *mbRelease, song *itunesResult
 		l.mu.Unlock()
 	}
 	return art
+}
+
+var errSkipped = errors.New("skipped")
+
+// cachedGet downloads url through the disk cache.
+func (l *Lookup) cachedGet(ctx context.Context, g *httpGetter, url string) ([]byte, error) {
+	if data, miss, ok := l.cache.get(url); ok {
+		if miss {
+			return nil, errNotFound
+		}
+		return data, nil
+	}
+	data, err := g.get(ctx, url, "image/*", maxArtworkBytes)
+	switch {
+	case errors.Is(err, errNotFound):
+		l.cache.putMiss(url)
+	case err == nil:
+		l.cache.put(url, data)
+	}
+	return data, err
+}
+
+func (l *Lookup) itunesArtwork(ctx context.Context, song *itunesResult, m Metadata) (*Artwork, error) {
+	artURL := ""
+	if song != nil {
+		artURL = song.ArtworkURL100
+	} else if m.Album != "" {
+		alb, err := l.itunes.findAlbum(ctx, firstNonEmpty(m.AlbumArtist, m.Artist), m.Album)
+		if err != nil || alb == nil {
+			return nil, err
+		}
+		artURL = alb.ArtworkURL100
+	}
+	if artURL == "" {
+		return nil, nil
+	}
+	var lastErr error
+	for _, u := range hiResITunesArtworkURLs(artURL) {
+		data, err := l.cachedGet(ctx, l.itunesCDN, u)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return newArtwork(data, "iTunes")
+	}
+	return nil, lastErr
+}
+
+// caaFront downloads a front cover from the Cover Art Archive, one at a time.
+// When the archive refuses a request it isn't contacted again until the
+// block expires; the block is saved so later runs respect it too.
+func (l *Lookup) caaFront(ctx context.Context, kind, mbid string, warnings *[]string) (*Artwork, error) {
+	if mbid == "" {
+		return nil, errNotFound
+	}
+	url := l.caa.frontURL(kind, mbid, l.caaFullSize)
+	if data, miss, ok := l.cache.get(url); ok {
+		if miss {
+			return nil, errNotFound
+		}
+		return newArtwork(data, "Cover Art Archive")
+	}
+
+	l.caaMu.Lock()
+	defer l.caaMu.Unlock()
+	if time.Now().Before(l.caaBlocked) {
+		if !l.caaWarned {
+			l.caaWarned = true
+			*warnings = append(*warnings, fmt.Sprintf("Cover Art Archive: not contacted until %s because it refused earlier requests", l.caaBlocked.Local().Format("Jan 2 15:04")))
+		}
+		return nil, errSkipped
+	}
+	data, err := l.cachedGet(ctx, l.caa.http, url)
+	var throttled *errThrottled
+	if errors.As(err, &throttled) {
+		wait := max(throttled.RetryAfter, caaBlockTime)
+		l.caaBlocked = time.Now().Add(wait)
+		l.cache.block(artCAA, l.caaBlocked)
+		l.caaWarned = true
+		return nil, fmt.Errorf("%v; not contacting it again until %s", err, l.caaBlocked.Local().Format("Jan 2 15:04"))
+	}
+	if err != nil {
+		return nil, err
+	}
+	return newArtwork(data, "Cover Art Archive")
 }

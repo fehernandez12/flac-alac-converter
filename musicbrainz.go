@@ -70,6 +70,11 @@ type mbRelease struct {
 	ReleaseGroup mbReleaseGroup   `json:"release-group"`
 	Media        []mbMedium       `json:"media"`
 	Genres       []mbGenre        `json:"genres"`
+	// CoverArtArchive tells whether the release has artwork, so the
+	// archive is only asked for covers that exist.
+	CoverArtArchive struct {
+		Front bool `json:"front"`
+	} `json:"cover-art-archive"`
 }
 
 type mbRecording struct {

@@ -39,6 +39,8 @@ type options struct {
 	ipod          bool
 	artSize       int
 	noCue         bool
+	artSources    string
+	contact       string
 }
 
 type job struct {
@@ -94,6 +96,8 @@ func newFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	fs.BoolVar(&o.showVersion, "version", false, "print version and exit")
 	fs.BoolVar(&o.ipod, "ipod", true, "iPod Classic (5th gen) compatible output: max 16-bit/48kHz stereo, baseline JPEG cover.\nUse -ipod=false to keep hi-res audio (24-bit, >48kHz) bit-exact and covers untouched")
 	fs.IntVar(&o.artSize, "art-size", defaultArtSize, "with -ipod: maximum embedded cover size in `pixels` per side")
+	fs.StringVar(&o.artSources, "art-sources", "itunes,caa", "with -m: artwork sources to try, in order (itunes = Apple, caa = Cover Art Archive)")
+	fs.StringVar(&o.contact, "contact", os.Getenv("FLAC2ALAC_CONTACT"), "your e-mail or URL, sent in the User-Agent as MusicBrainz and the Internet Archive request (default $FLAC2ALAC_CONTACT)")
 	fs.BoolVar(&o.noCue, "no-cue", false, "don't split single-file album images using their .cue sheet")
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, `flac2alac %s - convert FLAC files to Apple Lossless (ALAC, .m4a)
@@ -163,6 +167,18 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		fmt.Fprintln(stderr, "error: -metadata and -no-metadata are mutually exclusive")
 		return 2
 	}
+	var artSources []string
+	for _, src := range strings.Split(o.artSources, ",") {
+		switch src = strings.ToLower(strings.TrimSpace(src)); src {
+		case artITunes, artCAA:
+			artSources = append(artSources, src)
+		case "":
+		default:
+			fmt.Fprintf(stderr, "error: unknown artwork source %q (use itunes and/or caa)\n", src)
+			return 2
+		}
+	}
+	setContact(o.contact)
 	if o.jobs < 1 {
 		o.jobs = 1
 	}
@@ -196,7 +212,14 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 
 	a := &app{opts: o, conv: conv, stdout: stdout, stderr: stderr, coversSaved: map[string]bool{}}
 	if fetch {
-		a.lookup = NewLookup(ep, !o.noArt, o.itunesCountry)
+		a.lookup = NewLookup(LookupConfig{
+			Endpoints:     ep,
+			FetchArt:      !o.noArt,
+			ITunesCountry: o.itunesCountry,
+			ArtSources:    artSources,
+			// The iPod gets a <=1000px cover, so the 1200px thumbnail suffices.
+			CAAFullSize: !o.ipod || o.saveCover,
+		})
 	}
 
 	failed, skipped := a.runJobs(ctx, jobs)
@@ -460,6 +483,8 @@ type task struct {
 	duration  float64
 	lookup    *LookupResult
 	warnings  []string
+	cover     *Artwork // cover to embed; nil means the track's own embedded cover, if any
+	noArt     bool
 	skipped   bool
 	converted bool
 	err       error
@@ -538,6 +563,7 @@ func (a *app) runJobs(ctx context.Context, jobs []job) (failed, skipped int) {
 		a.forEach(ctx, gi, func(g int) { a.resolveAlbum(ctx, tasks, albums[g]) })
 	}
 
+	a.chooseCovers(ctx, tasks, albums)
 	a.forEach(ctx, ready, func(i int) { a.convert(ctx, tasks[i]) })
 
 	for _, t := range tasks {
@@ -547,6 +573,19 @@ func (a *app) runJobs(ctx context.Context, jobs []job) (failed, skipped int) {
 		case !t.converted: // failed or interrupted
 			failed++
 		}
+	}
+	noArt := 0
+	for _, t := range tasks {
+		if t.converted && t.noArt {
+			noArt++
+		}
+	}
+	if noArt > 0 {
+		hint := ""
+		if a.lookup == nil {
+			hint = " Use -m to download covers, or put a cover.jpg in the album folder."
+		}
+		a.logf(a.stderr, "\nwarning: %d track(s) have no artwork.%s\n", noArt, hint)
 	}
 	return failed, skipped
 }
@@ -657,7 +696,6 @@ func (a *app) convert(ctx context.Context, t *task) {
 		return
 	}
 	j, info, meta := t.j, t.info, t.meta
-	var art *Artwork
 	var notes []string
 	warnings := t.warnings
 	if res := t.lookup; res != nil {
@@ -666,16 +704,15 @@ func (a *app) convert(ctx context.Context, t *task) {
 			meta.Merge(res.Meta)
 			notes = append(notes, "tags: "+res.Source)
 		}
-		if res.Art != nil {
-			if info.HasArt && res.Art.Pixels() <= info.ArtWidth*info.ArtHeight {
-				notes = append(notes, fmt.Sprintf("art: kept embedded %dx%d", info.ArtWidth, info.ArtHeight))
-			} else {
-				art = res.Art
-				notes = append(notes, fmt.Sprintf("art: %dx%d from %s", art.Width, art.Height, art.Source))
-			}
-		}
 	}
-	if a.opts.ipod {
+	art := t.cover
+	if n := coverNote(t); n != "" {
+		notes = append(notes, n)
+	} else {
+		t.noArt = true
+		warnings = append(warnings, "no artwork: none embedded, no cover image in the folder, and none found online")
+	}
+	if a.opts.ipod && (art != nil || info.HasArt) {
 		w, h := info.ArtWidth, info.ArtHeight
 		if art != nil {
 			w, h = art.Width, art.Height
@@ -694,7 +731,7 @@ func (a *app) convert(ctx context.Context, t *task) {
 			a.fail(t, err)
 			return
 		}
-		if a.opts.saveCover && art != nil {
+		if a.opts.saveCover && art != nil && t.lookup != nil && art == t.lookup.Art {
 			if err := a.saveCover(filepath.Dir(j.out), art); err != nil {
 				warnings = append(warnings, "saving cover: "+err.Error())
 			}

@@ -8,13 +8,44 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
 var errNotFound = errors.New("not found")
 
-const userAgent = "flac2alac/" + version + " ( https://github.com/flac2alac )"
+// userAgent identifies the tool to web services. MusicBrainz and the Internet
+// Archive ask for contact information; set it with setContact.
+var userAgent = "flac2alac/" + version
+
+func setContact(contact string) {
+	userAgent = "flac2alac/" + version
+	if c := strings.TrimSpace(contact); c != "" {
+		userAgent += " ( " + c + " )"
+	}
+}
+
+// errThrottled reports that a service refused requests (403 or 429), which
+// means we must back off instead of retrying.
+type errThrottled struct {
+	Status     int
+	RetryAfter time.Duration
+}
+
+func (e *errThrottled) Error() string {
+	return fmt.Sprintf("refused by server (HTTP %d)", e.Status)
+}
+
+func retryAfter(h http.Header) time.Duration {
+	if secs, err := strconv.Atoi(h.Get("Retry-After")); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(h.Get("Retry-After")); err == nil {
+		return time.Until(t)
+	}
+	return 0
+}
 
 // rateLimiter spaces requests at least interval apart (shared across goroutines).
 type rateLimiter struct {
@@ -55,6 +86,9 @@ type httpGetter struct {
 	limiter *rateLimiter
 	// retryDelay is the base back-off delay for 429/503/network errors.
 	retryDelay time.Duration
+	attempts   int
+	// failFast returns errThrottled on 429 instead of retrying.
+	failFast bool
 }
 
 func newHTTPGetter(interval time.Duration) *httpGetter {
@@ -62,17 +96,18 @@ func newHTTPGetter(interval time.Duration) *httpGetter {
 		client:     &http.Client{Timeout: 2 * time.Minute},
 		limiter:    &rateLimiter{interval: interval},
 		retryDelay: 2 * time.Second,
+		attempts:   6,
 	}
 }
 
 // get performs a GET with rate limiting and retries, returning up to maxBytes of the body.
 // Transient failures (network errors, 429, 5xx) are retried with exponential
-// back-off, honoring Retry-After when the server sends it.
+// back-off, honoring Retry-After when the server sends it. 403 (and 429 when
+// failFast is set) returns *errThrottled immediately.
 func (g *httpGetter) get(ctx context.Context, url, accept string, maxBytes int64) ([]byte, error) {
-	const attempts = 6
 	var lastErr error
 	var wait time.Duration
-	for i := 0; i < attempts; i++ {
+	for i := 0; i < max(g.attempts, 1); i++ {
 		if i > 0 {
 			if wait <= 0 {
 				wait = g.retryDelay << (i - 1)
@@ -109,11 +144,12 @@ func (g *httpGetter) get(ctx context.Context, url, accept string, maxBytes int64
 		switch {
 		case resp.StatusCode == http.StatusNotFound:
 			return nil, errNotFound
+		case resp.StatusCode == http.StatusForbidden,
+			resp.StatusCode == http.StatusTooManyRequests && g.failFast:
+			return nil, &errThrottled{Status: resp.StatusCode, RetryAfter: retryAfter(resp.Header)}
 		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 			lastErr = fmt.Errorf("GET %s: HTTP %d", url, resp.StatusCode)
-			if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && secs > 0 {
-				wait = time.Duration(secs) * time.Second
-			}
+			wait = retryAfter(resp.Header)
 			continue
 		case resp.StatusCode != http.StatusOK:
 			return nil, fmt.Errorf("GET %s: HTTP %d", url, resp.StatusCode)

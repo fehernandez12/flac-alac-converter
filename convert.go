@@ -23,6 +23,7 @@ type AudioInfo struct {
 
 	HasArt    bool
 	ArtStream int
+	ArtCodec  string
 	ArtWidth  int
 	ArtHeight int
 
@@ -160,6 +161,15 @@ type probeOutput struct {
 	} `json:"format"`
 }
 
+func tagValue(tags map[string]string, key string) string {
+	for k, v := range tags {
+		if strings.EqualFold(k, key) {
+			return v
+		}
+	}
+	return ""
+}
+
 func (c *Converter) Probe(ctx context.Context, path string) (*AudioInfo, error) {
 	cmd := exec.CommandContext(ctx, c.FFprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "--", path)
 	out, err := cmd.Output()
@@ -178,7 +188,7 @@ func (c *Converter) Probe(ctx context.Context, path string) (*AudioInfo, error) 
 	info := &AudioInfo{ArtStream: -1}
 	info.Duration, _ = strconv.ParseFloat(p.Format.Duration, 64)
 	tags := map[string]string{}
-	foundAudio := false
+	foundAudio, artIsFront := false, false
 	for _, s := range p.Streams {
 		switch {
 		case s.CodecType == "audio" && !foundAudio:
@@ -193,12 +203,15 @@ func (c *Converter) Probe(ctx context.Context, path string) (*AudioInfo, error) 
 			for k, v := range s.Tags { // Ogg-FLAC stores comments on the stream
 				tags[k] = v
 			}
-		case s.CodecType == "video" && s.Disposition.AttachedPic == 1 &&
-			(s.CodecName == "mjpeg" || s.CodecName == "png") &&
-			s.Width*s.Height > info.ArtWidth*info.ArtHeight:
-			info.HasArt = true
-			info.ArtStream = s.Index
-			info.ArtWidth, info.ArtHeight = s.Width, s.Height
+		case s.CodecType == "video" && s.Disposition.AttachedPic == 1 && s.Width > 0 && s.Height > 0:
+			// Prefer the picture marked as the front cover, then the largest.
+			front := strings.EqualFold(tagValue(s.Tags, "comment"), "Cover (front)")
+			bigger := s.Width*s.Height > info.ArtWidth*info.ArtHeight
+			if !info.HasArt || (front && !artIsFront) || (front == artIsFront && bigger) {
+				info.HasArt, artIsFront = true, front
+				info.ArtStream, info.ArtCodec = s.Index, s.CodecName
+				info.ArtWidth, info.ArtHeight = s.Width, s.Height
+			}
 		}
 	}
 	if !foundAudio {
@@ -266,14 +279,24 @@ func (c *Converter) Convert(ctx context.Context, in, out string, info *AudioInfo
 		args = append(args, "-map", "0:"+strconv.Itoa(info.ArtStream))
 	}
 	if art != nil || info.HasArt {
-		if c.IPod {
+		artCodec := "mjpeg"
+		if art == nil {
+			artCodec = info.ArtCodec
+		} else if art.Ext == ".png" {
+			artCodec = "png"
+		}
+		switch {
+		case c.IPod:
 			// Large, PNG or progressive covers make the iPod skip tracks;
 			// re-encode as a bounded baseline JPEG.
 			n := strconv.Itoa(c.artSize())
 			args = append(args,
 				"-filter:v", "scale=w='min(iw,"+n+")':h='min(ih,"+n+")':force_original_aspect_ratio=decrease:flags=lanczos,format=yuvj420p",
 				"-c:v", "mjpeg", "-q:v", "2")
-		} else {
+		case artCodec != "mjpeg" && artCodec != "png":
+			// MP4 cover art must be JPEG or PNG (e.g. BMP/GIF covers would be dropped).
+			args = append(args, "-filter:v", "format=yuvj444p", "-c:v", "mjpeg", "-q:v", "1")
+		default:
 			args = append(args, "-c:v", "copy")
 		}
 		args = append(args, "-disposition:v:0", "attached_pic")
@@ -314,6 +337,16 @@ func (c *Converter) Convert(ctx context.Context, in, out string, info *AudioInfo
 			return ctx.Err()
 		}
 		return fmt.Errorf("ffmpeg: %v: %s", err, strings.TrimSpace(string(output)))
+	}
+	if art != nil || info.HasArt {
+		// Make sure the cover really made it into the file.
+		out, err := c.Probe(ctx, tmpName)
+		if err != nil {
+			return err
+		}
+		if !out.HasArt {
+			return errors.New("cover art is missing from the converted file")
+		}
 	}
 	if seg != nil {
 		got, err := c.sampleCount(ctx, tmpName)
